@@ -5,20 +5,20 @@ using System.IO;
 using UnityEditor;
 #endif
 
-// Song list for the start screen. New mp3 clips under Assets/Resource appear automatically in editor play mode.
+// 시작 화면에 보여줄 곡 목록입니다. 에디터 실행 중에는 Assets/Resource의 새 mp3도 자동으로 추가합니다.
 public static class SongLibrary
 {
-    // Per-song BPM is defined here.
-    // zzz currently uses 120 BPM as a placeholder until its real BPM is tuned.
+    // 곡별 BPM과 플레이 튜닝은 여기서 정의합니다.
+    // 마지막 네 값은 연속 스폰 확률, 최소 개수, 최대 개수, 박자 간격입니다.
     private static readonly SongInfo[] BuiltIns =
     {
-        new SongInfo("kanden", "Kanden", "Kanden", "Assets/Resource/Kanden.mp3", 103f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f),
-        new SongInfo("zzz", "zzz", "zzz", "Assets/Resource/zzz.mp3", 120f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f),
+        new SongInfo("kanden", "Kanden", "Kanden", "Assets/Resource/Kanden.mp3", 103f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f, 0.4f, 2, 3, 1),
+        new SongInfo("zzz", "zzz", "zzz", "Assets/Resource/zzz.mp3", 120f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f, 0.4f, 2, 3, 1),
     };
 
-    // Direct GameScene play uses this when no song was selected.
+    // 곡을 고르지 않고 GameScene을 바로 실행할 때 쓰는 기본 곡입니다.
     public static SongInfo DefaultSong => BuiltIns[0];
-    // Direct SampleScene play should test zzz.
+    // SampleScene을 바로 실행할 때는 zzz를 테스트 곡으로 씁니다.
     public static SongInfo SampleSceneSong => BuiltIns[1];
 
     public static List<SongInfo> GetSongs()
@@ -37,9 +37,9 @@ public static class SongLibrary
                 continue;
             }
 
-            // Unknown songs are playable immediately with safe defaults.
-            // They start at 120 BPM until a real SongInfo entry is added above.
-            songs.Add(new SongInfo(name.ToLowerInvariant(), name, name, path, 156f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f));
+            // 목록에 직접 등록되지 않은 곡도 안전 기본값으로 바로 플레이할 수 있게 합니다.
+            // 정확한 BPM과 패턴을 맞추려면 위 BuiltIns에 SongInfo를 추가하면 됩니다.
+            songs.Add(new SongInfo(name.ToLowerInvariant(), name, name, path, 156f, 0f, 2f, new[] { 2, 3 }, 0.22f, 1.65f, 0.4f, 2, 3, 1));
         }
 #endif
 

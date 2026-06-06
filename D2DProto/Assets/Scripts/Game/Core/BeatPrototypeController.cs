@@ -6,7 +6,7 @@ using UnityEngine.SceneManagement;
 using UnityEditor;
 #endif
 
-// Main in-game runtime controller. It owns song playback, spawning, input, hit results, and temporary UI.
+// 인게임 실행 흐름을 담당합니다. 노래 재생, 적 스폰, 입력, 히트 판정, 임시 UI를 한곳에서 묶습니다.
 [DefaultExecutionOrder(-100)]
 public sealed class BeatPrototypeController : MonoBehaviour
 {
@@ -15,9 +15,9 @@ public sealed class BeatPrototypeController : MonoBehaviour
     [System.Serializable]
     private sealed class AudioCfg
     {
-        // Optional manual override. When empty, the selected song config is used.
+        // 비워두면 선택한 SongInfo의 음악을 사용합니다.
         public AudioClip music;
-        // Shared hit sound. Loaded from Assets/Resource/kick.mp3 in editor if empty.
+        // 비워두면 Assets/Resource/kick.mp3를 타격음으로 읽습니다.
         public AudioClip hit;
         [Range(0f, 1.5f)] public float hitVol = 1f;
     }
@@ -25,10 +25,10 @@ public sealed class BeatPrototypeController : MonoBehaviour
     [System.Serializable]
     private sealed class EnemyCfg
     {
-        // 3-beat and 2-beat enemy visual sizes.
+        // 3박자 적과 2박자 적의 크기입니다.
         public Vector3 size = new Vector3(0.45f, 0.45f, 0.45f);
         public Vector3 fastSize = new Vector3(0.68f, 0.68f, 0.68f);
-        // Hue sources. BeatEnemy raises saturation while moving.
+        // 적은 이 색상의 Hue를 기준으로 접근할수록 채도만 올립니다.
         public Color color = new Color(1f, 0.22f, 0.16f);
         public Color fastColor = new Color(1f, 0.52f, 0.08f);
         [Range(0f, 1f)] public float startSat = 0.3f;
@@ -39,11 +39,17 @@ public sealed class BeatPrototypeController : MonoBehaviour
     [System.Serializable]
     private sealed class SpawnCfg
     {
-        // These values are overwritten by the selected SongInfo at runtime.
+        // 선택한 곡의 SongInfo 값으로 시작 시 덮어씁니다.
         public float every = 2f;
         public int[] beats = { 2, 3 };
         [Range(0.05f, 1f)] public float movePart = 0.22f;
         [Range(1f, 4f)] public float movePower = 1.65f;
+        [Range(0f, 1f)] public float chainChance = 0.35f;
+        [Min(1)] public int chainMin = 2;
+        [Min(1)] public int chainMax = 3;
+        [Min(1)] public int chainStep = 1;
+        [Range(0f, 1f)] public float offbeatChance = 0f;
+        [Range(0.1f, 0.9f)] public float offbeatStep = 0.5f;
         public float lookAhead = 0.05f;
     }
 
@@ -52,11 +58,24 @@ public sealed class BeatPrototypeController : MonoBehaviour
     {
         public float window = 0.22f;
         public float hold = 0.14f;
+        public float chordWait = 0.035f;
     }
 
     [System.Serializable]
     private sealed class FxCfg
     {
+        // 일반 적이 두 번째 접근 지점에서 띄울 노란 빛 이미지입니다.
+        public Sprite yellowLight;
+        public string yellowRes = "img/yellowLight";
+        public string yellowPath = "Assets/Resource/img/yellowLight.png";
+        // 2박자 적이 첫 번째 접근 지점에서 띄울 빨간 빛 이미지입니다.
+        public Sprite redLight;
+        public string redRes = "img/redLight";
+        public string redPath = "Assets/Resource/img/redLight.png";
+        public float lightPpu = 100f;
+        public float lightTime = 0.2f;
+        [Range(0f, 1f)] public float lightAlpha = 0.82f;
+        public float lightWidth = 1f;
         public float shakeTime = 0.11f;
         public float shakePower = 0.16f;
         public float punchTime = 0.11f;
@@ -68,6 +87,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
     {
         [Range(0f, 0.04f)] public float fxBonus = 0.01f;
         [Min(0)] public int fxCap = 30;
+        [Min(1)] public int whiffBreak = 2;
     }
 
     [Header("Grouped Settings")]
@@ -78,11 +98,12 @@ public sealed class BeatPrototypeController : MonoBehaviour
     [SerializeField] private FxCfg fx = new FxCfg();
     [SerializeField] private ComboCfg combo = new ComboCfg();
 
-    // Runtime lookup tables and active objects.
+    // 런타임에서 빠르게 찾기 위한 히트박스 맵과 살아있는 적 목록입니다.
     private readonly Dictionary<BeatDirection, BeatHitbox> hitMap = new Dictionary<BeatDirection, BeatHitbox>();
     private readonly List<BeatEnemy> live = new List<BeatEnemy>();
 
     private SongInfo song;
+    private LevelInfo level;
     private AudioSource music;
     private AudioSource sfx;
     private Transform player;
@@ -95,11 +116,18 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private int spawnBeatStep;
     private int hits;
     private int misses;
+    private int whiffs;
     private int comboNow;
     private int comboBest;
+    private bool returningToStart;
+    private bool inputPending;
+    private bool pendingLeft;
+    private bool pendingRight;
+    private bool pendingUp;
+    private float inputResolveAt;
 
-    // Beat length is calculated from the selected song's BPM.
-    // Kanden and zzz can therefore use different timing without changing gameplay code.
+    // 박자 길이는 선택한 곡의 BPM에서 계산합니다.
+    // 그래서 Kanden과 zzz가 서로 다른 BPM이어도 게임 코드는 그대로 쓸 수 있습니다.
     private float BeatSec => 60f / Mathf.Max(1f, song != null ? song.Bpm : 103f);
 
     #endregion
@@ -110,6 +138,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
     {
         InitSong();
         InitCamera();
+        InitFxAssets();
         InitPlayer();
         InitHitboxes();
         InitStatus();
@@ -118,7 +147,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         spawnBeatStep = Mathf.Max(1, Mathf.RoundToInt(spawn.every / BeatSec));
         nextBeat = 0;
 
-        SpawnGroup(nextBeat);
+        SpawnPhrase(nextBeat);
         nextBeat += spawnBeatStep;
         RefreshStatus();
     }
@@ -132,6 +161,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
         ReadInput();
         ScheduleSpawns();
+        CheckGameEnd();
     }
 
     #endregion
@@ -140,16 +170,23 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void InitSong()
     {
-        // SongChoice is set by the start-screen UI.
-        // GameScene uses that selected song; SampleScene is forced to the zzz test song.
+        // 시작 화면에서 고른 곡은 SongChoice에 저장됩니다.
+        // GameScene은 선택한 곡을 쓰고, SampleScene은 zzz 테스트 곡을 강제로 씁니다.
         song = SongChoice.GetForScene(SceneManager.GetActiveScene().name);
+        level = SongChoice.GetLevelForScene(SceneManager.GetActiveScene().name);
 
-        // Copy song-specific tuning before spawn scheduling starts.
-        // BPM is read through BeatSec, while these values control spawn rate and movement feel.
+        // 스폰 예약이 시작되기 전에 곡별 튜닝 값을 복사합니다.
+        // BPM은 BeatSec에서 읽고, 아래 값들은 스폰 간격과 이동 느낌을 조절합니다.
         spawn.every = song.SpawnEvery;
         spawn.beats = song.TravelBeats;
         spawn.movePart = song.MovePart;
         spawn.movePower = song.MovePower;
+        spawn.chainChance = song.ChainChance * Mathf.Clamp01(level.ChainScale);
+        spawn.chainMin = song.ChainMin;
+        spawn.chainMax = song.ChainMax;
+        spawn.chainStep = song.ChainStep;
+        spawn.offbeatChance = level.OffbeatChance;
+        spawn.offbeatStep = level.OffbeatStep;
     }
 
     private void InitAudio()
@@ -185,6 +222,29 @@ public sealed class BeatPrototypeController : MonoBehaviour
         audio.music.LoadAudioData();
         songDsp = AudioSettings.dspTime + 0.1d;
         music.PlayScheduled(songDsp);
+    }
+
+    private void InitFxAssets()
+    {
+        if (fx.yellowLight == null)
+        {
+            fx.yellowLight = BeatImageAsset.LoadSprite(fx.yellowRes, fx.yellowPath, fx.lightPpu);
+        }
+
+        if (fx.yellowLight == null)
+        {
+            Debug.LogWarning($"Yellow approach light image not found: {fx.yellowPath}");
+        }
+
+        if (fx.redLight == null)
+        {
+            fx.redLight = BeatImageAsset.LoadSprite(fx.redRes, fx.redPath, fx.lightPpu);
+        }
+
+        if (fx.redLight == null)
+        {
+            Debug.LogWarning($"Red approach light image not found: {fx.redPath}");
+        }
     }
 
     private void InitPlayer()
@@ -301,56 +361,132 @@ public sealed class BeatPrototypeController : MonoBehaviour
         bool rightHeld = Input.GetKey(KeyCode.RightArrow);
         bool upHeld = Input.GetKey(KeyCode.UpArrow);
 
-        bool upRight = upHeld && rightHeld && (upDown || rightDown);
-        bool upLeft = upHeld && leftHeld && (upDown || leftDown);
-
-        if (upRight && !upLeft)
+        if (leftDown || rightDown || upDown)
         {
-            Fire(BeatDirection.UpRight);
-            return;
+            QueueInputChord(leftDown, rightDown, upDown, leftHeld, rightHeld, upHeld);
         }
 
-        if (upLeft && !upRight)
+        if (inputPending && Time.time >= inputResolveAt)
         {
-            Fire(BeatDirection.UpLeft);
-            return;
-        }
-
-        if (upRight && upLeft)
-        {
-            if (rightDown && !leftDown)
-            {
-                Fire(BeatDirection.UpRight);
-            }
-            else if (leftDown && !rightDown)
-            {
-                Fire(BeatDirection.UpLeft);
-            }
-
-            return;
-        }
-
-        if (leftDown && !upHeld)
-        {
-            Fire(BeatDirection.Left);
-        }
-
-        if (rightDown && !upHeld)
-        {
-            Fire(BeatDirection.Right);
-        }
-
-        if (upDown && !leftHeld && !rightHeld)
-        {
-            Fire(BeatDirection.Up);
+            ResolveInputChord();
         }
     }
 
-    private void Fire(BeatDirection dir)
+    private void AddFireDirection(List<BeatDirection> dirs, BeatDirection dir)
     {
-        if (hitMap.TryGetValue(dir, out BeatHitbox box))
+        if (!dirs.Contains(dir))
         {
-            box.Fire();
+            dirs.Add(dir);
+        }
+    }
+
+    private void QueueInputChord(bool leftDown, bool rightDown, bool upDown, bool leftHeld, bool rightHeld, bool upHeld)
+    {
+        // 아주 짧은 시간 동안 방향키 입력을 모아 대각선 입력을 하나의 공격 의도로 처리합니다.
+        if (!inputPending)
+        {
+            pendingLeft = false;
+            pendingRight = false;
+            pendingUp = false;
+            inputPending = true;
+            inputResolveAt = Time.time + Mathf.Max(0f, hit.chordWait);
+        }
+
+        pendingLeft |= leftDown || leftHeld;
+        pendingRight |= rightDown || rightHeld;
+        pendingUp |= upDown || upHeld;
+
+        if (HasPendingCombinedInput())
+        {
+            ResolveInputChord();
+        }
+    }
+
+    private bool HasPendingDiagonal()
+    {
+        return pendingUp && (pendingLeft || pendingRight);
+    }
+
+    private bool HasPendingCombinedInput()
+    {
+        // 대각선 입력뿐 아니라 왼쪽+오른쪽 동시 입력도 하나의 공격 묶음으로 봅니다.
+        return HasPendingDiagonal() || (pendingLeft && pendingRight);
+    }
+
+    private void ResolveInputChord()
+    {
+        List<BeatDirection> dirs = new List<BeatDirection>();
+
+        if (pendingUp && pendingRight)
+        {
+            AddFireDirection(dirs, BeatDirection.Up);
+            AddFireDirection(dirs, BeatDirection.Right);
+            AddFireDirection(dirs, BeatDirection.UpRight);
+        }
+
+        if (pendingUp && pendingLeft)
+        {
+            AddFireDirection(dirs, BeatDirection.Up);
+            AddFireDirection(dirs, BeatDirection.Left);
+            AddFireDirection(dirs, BeatDirection.UpLeft);
+        }
+
+        if (!HasPendingDiagonal())
+        {
+            if (pendingLeft)
+            {
+                AddFireDirection(dirs, BeatDirection.Left);
+            }
+
+            if (pendingRight)
+            {
+                AddFireDirection(dirs, BeatDirection.Right);
+            }
+
+            if (pendingUp)
+            {
+                AddFireDirection(dirs, BeatDirection.Up);
+            }
+        }
+
+        ClearInputChord();
+
+        if (dirs.Count > 0)
+        {
+            FireMany(dirs);
+        }
+    }
+
+    private void ClearInputChord()
+    {
+        inputPending = false;
+        pendingLeft = false;
+        pendingRight = false;
+        pendingUp = false;
+    }
+
+    private void FireMany(List<BeatDirection> dirs)
+    {
+        bool touchedEnemy = false;
+
+        for (int i = 0; i < dirs.Count; i++)
+        {
+            if (hitMap.TryGetValue(dirs[i], out BeatHitbox box))
+            {
+                touchedEnemy |= box.Fire();
+            }
+        }
+
+        if (!touchedEnemy)
+        {
+            RegisterWhiff();
+            return;
+        }
+
+        if (whiffs > 0)
+        {
+            whiffs = 0;
+            RefreshStatus();
         }
     }
 
@@ -368,6 +504,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
 
         hits++;
+        whiffs = 0;
         comboNow++;
         comboBest = Mathf.Max(comboBest, comboNow);
 
@@ -389,8 +526,46 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
 
         misses++;
+        whiffs = 0;
         comboNow = 0;
         RefreshStatus();
+    }
+
+    private void RegisterWhiff()
+    {
+        whiffs++;
+
+        if (whiffs >= Mathf.Max(1, combo.whiffBreak))
+        {
+            comboNow = 0;
+            whiffs = 0;
+        }
+
+        RefreshStatus();
+    }
+
+    public void ShowApproachLight(Vector3 worldPosition)
+    {
+        // 적이 두 번째 박자 지점에 도착했을 때, 해당 x 위치에 화면 세로 빛을 띄웁니다.
+        BeatScreenLight.FlashVertical(
+            fx.yellowLight,
+            worldPosition,
+            fx.lightTime,
+            fx.lightAlpha,
+            fx.lightWidth,
+            "Approach Yellow Light");
+    }
+
+    public void ShowFastApproachLight(Vector3 worldPosition)
+    {
+        // 2박자 적이 첫 번째 박자 지점에 도착했을 때, 빨간 세로 빛을 띄웁니다.
+        BeatScreenLight.FlashVertical(
+            fx.redLight,
+            worldPosition,
+            fx.lightTime,
+            fx.lightAlpha,
+            fx.lightWidth,
+            "Approach Red Light");
     }
 
     private void HitFx(BeatEnemy target)
@@ -419,6 +594,28 @@ public sealed class BeatPrototypeController : MonoBehaviour
         BeatImpactBurst.Spawn(target.transform.position, target.CurrentColor, power);
     }
 
+    private void CheckGameEnd()
+    {
+        // 노래가 끝나고 남은 적까지 모두 처리되면 시작 씬으로 돌아갑니다.
+        if (returningToStart || music == null || music.clip == null)
+        {
+            return;
+        }
+
+        if (SongTime(AudioSettings.dspTime) < music.clip.length)
+        {
+            return;
+        }
+
+        if (live.Count > 0)
+        {
+            return;
+        }
+
+        returningToStart = true;
+        SceneManager.LoadScene(BeatScenes.Start);
+    }
+
     #endregion
 
     #region Spawning
@@ -434,20 +631,37 @@ public sealed class BeatPrototypeController : MonoBehaviour
                 break;
             }
 
-            SpawnGroup(nextBeat);
+            SpawnPhrase(nextBeat);
             nextBeat += spawnBeatStep;
         }
     }
 
-    private void SpawnGroup(int beat)
+    private void SpawnPhrase(float baseBeat)
+    {
+        float spacing = PickChainSpacing();
+        int chainCount = PickChainCount(spacing);
+        int travel = PickTravel();
+
+        for (int i = 0; i < chainCount; i++)
+        {
+            float beat = baseBeat + i * spacing;
+            if (music.clip != null && BeatToDsp(beat) - songDsp > music.clip.length)
+            {
+                break;
+            }
+
+            SpawnGroup(beat, travel);
+        }
+    }
+
+    private void SpawnGroup(float beat, int travel)
     {
         if (player == null)
         {
             return;
         }
 
-        BeatDirection[] dirs = BeatSpawnPatternCatalog.GetRandomPattern();
-        int travel = PickTravel();
+        BeatDirection[] dirs = BeatSpawnPatternCatalog.GetRandomPattern(level.AllowMultiPatterns);
 
         for (int i = 0; i < dirs.Length; i++)
         {
@@ -455,7 +669,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
     }
 
-    private void SpawnOne(int beat, BeatDirection dir, int travel)
+    private void SpawnOne(float beat, BeatDirection dir, int travel)
     {
         BeatLane lane = BeatLaneCatalog.Get(dir);
         Vector3 end = player.position;
@@ -491,7 +705,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private BeatEnemy CreateEnemy(Vector3 pos)
     {
-        // Enemy prefab was removed per request; enemies are created directly for now.
+        // 요청대로 적 프리팹을 쓰지 않고, 지금은 런타임에서 바로 생성합니다.
         GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
         obj.transform.position = pos;
         BeatVisualUtility.SetMaterial(obj, Color.white);
@@ -526,6 +740,31 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
 
         return Mathf.Max(1, spawn.beats[Random.Range(0, spawn.beats.Length)]);
+    }
+
+    private float PickChainSpacing()
+    {
+        bool useOffbeat = Random.value < spawn.offbeatChance;
+        if (useOffbeat)
+        {
+            return Mathf.Clamp(spawn.offbeatStep, 0.1f, 0.9f);
+        }
+
+        return Mathf.Max(1, spawn.chainStep);
+    }
+
+    private int PickChainCount(float spacing)
+    {
+        if (Random.value > spawn.chainChance)
+        {
+            return 1;
+        }
+
+        float safeSpacing = Mathf.Max(0.1f, spacing);
+        int maxBeforeNextBase = Mathf.Max(1, Mathf.FloorToInt((Mathf.Max(1, spawnBeatStep) - 0.01f) / safeSpacing) + 1);
+        int maxCount = Mathf.Clamp(spawn.chainMax, 1, maxBeforeNextBase);
+        int minCount = Mathf.Clamp(spawn.chainMin, 1, maxCount);
+        return Random.Range(minCount, maxCount + 1);
     }
 
     #endregion
@@ -575,7 +814,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         return clip;
     }
 
-    private double BeatToDsp(int beat)
+    private double BeatToDsp(float beat)
     {
         return songDsp + song.Offset + beat * BeatSec;
     }
@@ -592,7 +831,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
             return;
         }
 
-        uiText.text = $"{song.Title}\nHits {hits}   Misses {misses}\nCombo {comboNow}   Max {comboBest}";
+        uiText.text = $"{song.Title} / {level.Title}\nHits {hits}   Misses {misses}\nCombo {comboNow}   Max {comboBest}\nWhiff {whiffs}/{Mathf.Max(1, combo.whiffBreak)}";
     }
 
     #endregion

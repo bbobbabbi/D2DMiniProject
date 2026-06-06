@@ -1,7 +1,7 @@
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-// Installs the correct runtime object whenever scenes change.
+// 씬이 바뀔 때마다 현재 씬에 필요한 런타임 오브젝트를 자동으로 설치합니다.
 public static class BeatSceneBootstrap
 {
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]

@@ -1,25 +1,25 @@
 using UnityEngine;
 
-// 적을 잡았을 때 짧게 퍼지는 큐브 파편 이펙트입니다.
+// 적을 맞췄을 때 짧게 터지는 큐브 파편 이펙트입니다.
 public sealed class BeatImpactBurst : MonoBehaviour
 {
     // 각 파편은 독립적인 속도와 수명을 가집니다.
     private Vector3 velocity;
     private float lifetime;
     private float age;
-    // 파편 색을 MaterialPropertyBlock으로 바꿔 불필요한 머티리얼 생성을 줄입니다.
+    // MaterialPropertyBlock으로 색만 바꿔 불필요한 머티리얼 생성을 줄입니다.
     private Renderer shardRenderer;
     private MaterialPropertyBlock propertyBlock;
     private Color color;
 
     public static void Spawn(Vector3 position, Color color, float strength)
     {
-        // 강한 히트일수록 파편 수와 퍼지는 속도를 조금 늘립니다.
+        // 콤보가 높거나 2박자 적이면 strength가 올라가 파편 수가 조금 늘어납니다.
         int shardCount = Mathf.RoundToInt(Mathf.Lerp(7f, 11f, Mathf.Clamp01(strength - 1f)));
 
         for (int i = 0; i < shardCount; i++)
         {
-            // 프로토타입용으로 간단한 큐브 파편을 런타임 생성합니다.
+            // 프로토타입용으로 간단한 큐브 파편을 런타임에 생성합니다.
             GameObject shard = GameObject.CreatePrimitive(PrimitiveType.Cube);
             shard.name = "Beat Hit Shard";
             shard.transform.position = position + new Vector3(0f, 0f, -0.05f);
@@ -28,7 +28,7 @@ public sealed class BeatImpactBurst : MonoBehaviour
             Collider collider = shard.GetComponent<Collider>();
             if (collider != null)
             {
-                // 파편은 시각 효과일 뿐이므로 충돌에 참여하지 않습니다.
+                // 파편은 시각 효과라 충돌 판정에 참여하지 않습니다.
                 Destroy(collider);
             }
 
@@ -38,7 +38,7 @@ public sealed class BeatImpactBurst : MonoBehaviour
             Vector2 direction = Random.insideUnitCircle.normalized;
             if (direction.sqrMagnitude < 0.01f)
             {
-                // 드물게 zero vector가 나오면 위쪽으로 튀게 합니다.
+                // 아주 드물게 zero vector가 나오면 위쪽으로 튀게 합니다.
                 direction = Vector2.up;
             }
 
@@ -49,7 +49,7 @@ public sealed class BeatImpactBurst : MonoBehaviour
 
     private void Initialize(Vector3 startVelocity, float shardLifetime, Color shardColor)
     {
-        // 적 색을 이어받되, 순간적으로 번쩍이는 느낌을 위해 흰색을 조금 섞습니다.
+        // 적 색을 이어받되, 너무 어둡지 않게 흰색을 조금 섞습니다.
         velocity = startVelocity;
         lifetime = Mathf.Max(0.01f, shardLifetime);
         color = Color.Lerp(Color.white, shardColor, 0.85f);
@@ -60,11 +60,11 @@ public sealed class BeatImpactBurst : MonoBehaviour
 
     private void Update()
     {
-        // 파편은 unscaledDeltaTime을 써서 타임스케일 변화와 무관하게 사라집니다.
+        // 타임스케일 변화와 상관없이 일정하게 사라지도록 unscaledDeltaTime을 씁니다.
         age += Time.unscaledDeltaTime;
         float progress = Mathf.Clamp01(age / lifetime);
 
-        // 밖으로 튀며 점점 작아지고 감속합니다.
+        // 밖으로 튀면서 점점 작아지고 감속합니다.
         transform.position += velocity * Time.unscaledDeltaTime;
         transform.localScale *= Mathf.Exp(-6f * Time.unscaledDeltaTime);
         velocity = Vector3.Lerp(velocity, Vector3.zero, 9f * Time.unscaledDeltaTime);
@@ -78,7 +78,7 @@ public sealed class BeatImpactBurst : MonoBehaviour
 
     private void ApplyColor(float alpha)
     {
-        // 수명 진행도에 따라 알파를 낮춰 사라지는 느낌을 줍니다.
+        // 남은 수명에 따라 알파를 낮춰 자연스럽게 사라지게 합니다.
         if (shardRenderer == null)
         {
             return;
