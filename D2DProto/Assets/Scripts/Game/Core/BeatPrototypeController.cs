@@ -28,6 +28,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         // 3박자 적과 2박자 적의 크기입니다.
         public Vector3 size = new Vector3(0.45f, 0.45f, 0.45f);
         public Vector3 fastSize = new Vector3(0.68f, 0.68f, 0.68f);
+        public Vector3 attackSize = new Vector3(0.7f, 0.7f, 0.7f);
         // 적은 이 색상의 Hue를 기준으로 접근할수록 채도만 올립니다.
         public Color color = new Color(1f, 0.22f, 0.16f);
         public Color fastColor = new Color(1f, 0.52f, 0.08f);
@@ -50,6 +51,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         [Min(1)] public int chainStep = 1;
         [Range(0f, 1f)] public float offbeatChance = 0f;
         [Range(0.1f, 0.9f)] public float offbeatStep = 0.5f;
+        [Range(0f, 1f)] public float attackChance = 0.22f;
         public float lookAhead = 0.05f;
     }
 
@@ -58,7 +60,16 @@ public sealed class BeatPrototypeController : MonoBehaviour
     {
         public float window = 0.22f;
         public float hold = 0.14f;
+        public float guardHold = 0.14f;
         public float chordWait = 0.035f;
+    }
+
+    [System.Serializable]
+    private sealed class SkillCfg
+    {
+        // 스킬은 방향키 입력을 짧은 시간 동안 모아서 커맨드가 맞는지 확인한다.
+        public float maxGap = 0.45f;
+        public int maxUses = 2;
     }
 
     [System.Serializable]
@@ -97,10 +108,14 @@ public sealed class BeatPrototypeController : MonoBehaviour
     [SerializeField] private HitCfg hit = new HitCfg();
     [SerializeField] private FxCfg fx = new FxCfg();
     [SerializeField] private ComboCfg combo = new ComboCfg();
+    [SerializeField] private SkillCfg skill = new SkillCfg();
 
     // 런타임에서 빠르게 찾기 위한 히트박스 맵과 살아있는 적 목록입니다.
     private readonly Dictionary<BeatDirection, BeatHitbox> hitMap = new Dictionary<BeatDirection, BeatHitbox>();
+    private readonly Dictionary<BeatDirection, BeatGuardHitbox> guardMap = new Dictionary<BeatDirection, BeatGuardHitbox>();
     private readonly List<BeatEnemy> live = new List<BeatEnemy>();
+    private readonly List<BeatEnemyAttack> liveAttacks = new List<BeatEnemyAttack>();
+    private readonly BeatSkillInput[] skillBuffer = new BeatSkillInput[8];
 
     private SongInfo song;
     private LevelInfo level;
@@ -116,14 +131,21 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private int spawnBeatStep;
     private int hits;
     private int misses;
+    private int blocks;
     private int whiffs;
     private int comboNow;
     private int comboBest;
+    private int skillUsesLeft;
+    private int skillBufferCount;
+    private int skillComboSnapshot;
+    private float lastSkillInputAt;
     private bool returningToStart;
     private bool inputPending;
     private bool pendingLeft;
     private bool pendingRight;
     private bool pendingUp;
+    private bool pendingGuard;
+    private bool skipCombatInputThisFrame;
     private float inputResolveAt;
 
     // 박자 길이는 선택한 곡의 BPM에서 계산합니다.
@@ -146,6 +168,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
         spawnBeatStep = Mathf.Max(1, Mathf.RoundToInt(spawn.every / BeatSec));
         nextBeat = 0;
+        skillUsesLeft = Mathf.Max(0, skill.maxUses);
 
         SpawnPhrase(nextBeat);
         nextBeat += spawnBeatStep;
@@ -159,6 +182,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
             return;
         }
 
+        ReadSkillInput();
         ReadInput();
         ScheduleSpawns();
         CheckGameEnd();
@@ -310,6 +334,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private void InitHitboxes()
     {
         hitMap.Clear();
+        guardMap.Clear();
 
         for (int i = 0; i < BeatLaneCatalog.All.Length; i++)
         {
@@ -332,6 +357,25 @@ public sealed class BeatPrototypeController : MonoBehaviour
             box.Initialize(this, lane.Direction, hit.hold);
             hitMap.Add(lane.Direction, box);
             obj.SetActive(false);
+
+            GameObject guardObj = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            guardObj.name = $"{lane.Direction} Guardbox";
+            guardObj.transform.SetParent(player, false);
+            PlaceHitbox(guardObj.transform, lane.Direction);
+
+            BoxCollider guardCol = guardObj.GetComponent<BoxCollider>();
+            guardCol.isTrigger = true;
+
+            Rigidbody guardRb = guardObj.AddComponent<Rigidbody>();
+            guardRb.useGravity = false;
+            guardRb.isKinematic = true;
+
+            BeatVisualUtility.SetMaterial(guardObj, new Color(0.15f, 0.65f, 1f));
+
+            BeatGuardHitbox guard = guardObj.AddComponent<BeatGuardHitbox>();
+            guard.Initialize(this, lane.Direction, hit.guardHold);
+            guardMap.Add(lane.Direction, guard);
+            guardObj.SetActive(false);
         }
     }
 
@@ -351,8 +395,228 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     #region Input and Hit Flow
 
+    private void ReadSkillInput()
+    {
+        skipCombatInputThisFrame = false;
+
+        if (Input.GetKey(KeyCode.Space))
+        {
+            ClearSkillInput();
+            return;
+        }
+
+        if (skillBufferCount > 0 && Time.time - lastSkillInputAt > Mathf.Max(0.05f, skill.maxGap))
+        {
+            if (skillBufferCount >= 2)
+            {
+                FailSkillInput();
+            }
+            else
+            {
+                ClearSkillInput();
+            }
+        }
+
+        int downCount = CountSkillKeyDowns();
+        if (downCount > 1)
+        {
+            if (skillBufferCount >= 2)
+            {
+                FailSkillInput();
+            }
+            else
+            {
+                ClearSkillInput();
+            }
+
+            return;
+        }
+
+        if (downCount == 1 && TryReadSkillInput(out BeatSkillInput input))
+        {
+            QueueSkillInput(input);
+        }
+    }
+
+    private int CountSkillKeyDowns()
+    {
+        int count = 0;
+
+        if (Input.GetKeyDown(KeyCode.LeftArrow))
+        {
+            count++;
+        }
+
+        if (Input.GetKeyDown(KeyCode.DownArrow))
+        {
+            count++;
+        }
+
+        if (Input.GetKeyDown(KeyCode.RightArrow))
+        {
+            count++;
+        }
+
+        if (Input.GetKeyDown(KeyCode.UpArrow))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private bool TryReadSkillInput(out BeatSkillInput input)
+    {
+        if (Input.GetKeyDown(KeyCode.LeftArrow))
+        {
+            input = BeatSkillInput.Left;
+            return true;
+        }
+
+        if (Input.GetKeyDown(KeyCode.DownArrow))
+        {
+            input = BeatSkillInput.Down;
+            return true;
+        }
+
+        if (Input.GetKeyDown(KeyCode.RightArrow))
+        {
+            input = BeatSkillInput.Right;
+            return true;
+        }
+
+        if (Input.GetKeyDown(KeyCode.UpArrow))
+        {
+            input = BeatSkillInput.Up;
+            return true;
+        }
+
+        input = BeatSkillInput.Left;
+        return false;
+    }
+
+    private void QueueSkillInput(BeatSkillInput input)
+    {
+        if (skillBufferCount >= skillBuffer.Length)
+        {
+            FailSkillInput();
+            return;
+        }
+
+        int beforeCount = skillBufferCount;
+        skillBuffer[skillBufferCount] = input;
+        skillBufferCount++;
+        lastSkillInputAt = Time.time;
+
+        if (skillBufferCount == 1)
+        {
+            if (!BeatSkillCatalog.HasPrefix(skillBuffer, skillBufferCount))
+            {
+                ClearSkillInput();
+                return;
+            }
+
+            skillComboSnapshot = comboNow;
+        }
+
+        BeatSkillDefinition exact = BeatSkillCatalog.FindExact(skillBuffer, skillBufferCount);
+        if (exact != null)
+        {
+            skipCombatInputThisFrame = beforeCount > 0;
+            ExecuteSkill(exact);
+            return;
+        }
+
+        if (!BeatSkillCatalog.HasPrefix(skillBuffer, skillBufferCount))
+        {
+            if (beforeCount >= 2)
+            {
+                skipCombatInputThisFrame = true;
+                FailSkillInput();
+            }
+            else
+            {
+                ClearSkillInput();
+            }
+            return;
+        }
+
+        if (beforeCount > 0)
+        {
+            skipCombatInputThisFrame = true;
+        }
+    }
+
+    private void ExecuteSkill(BeatSkillDefinition skillDef)
+    {
+        if (skillUsesLeft <= 0)
+        {
+            FailSkillInput();
+            return;
+        }
+
+        skillUsesLeft--;
+        skillBufferCount = 0;
+        comboNow = Mathf.Max(comboNow, skillComboSnapshot);
+        whiffs = 0;
+
+        if (skillDef == BeatSkillCatalog.ClearEnemies)
+        {
+            ClearVisibleEnemies();
+        }
+
+        if (camFx != null)
+        {
+            camFx.Shake(fx.shakeTime * 1.3f, fx.shakePower * 1.4f);
+        }
+
+        if (punchFx != null)
+        {
+            punchFx.Punch(fx.punchTime * 1.2f, fx.punchScale + 0.08f);
+        }
+
+        RefreshStatus();
+    }
+
+    private void ClearVisibleEnemies()
+    {
+        for (int i = live.Count - 1; i >= 0; i--)
+        {
+            BeatEnemy target = live[i];
+            if (target == null || target.IsConsumed)
+            {
+                continue;
+            }
+
+            BeatImpactBurst.Spawn(target.transform.position, target.CurrentColor, 1.15f);
+            target.Consume();
+        }
+
+        live.Clear();
+    }
+
+    private void FailSkillInput()
+    {
+        ClearSkillInput();
+        comboNow = 0;
+        whiffs = 0;
+        RefreshStatus();
+    }
+
+    private void ClearSkillInput()
+    {
+        skillBufferCount = 0;
+        skillComboSnapshot = 0;
+    }
+
     private void ReadInput()
     {
+        if (skipCombatInputThisFrame)
+        {
+            ClearInputChord();
+            return;
+        }
+
         bool leftDown = Input.GetKeyDown(KeyCode.LeftArrow);
         bool rightDown = Input.GetKeyDown(KeyCode.RightArrow);
         bool upDown = Input.GetKeyDown(KeyCode.UpArrow);
@@ -360,10 +624,12 @@ public sealed class BeatPrototypeController : MonoBehaviour
         bool leftHeld = Input.GetKey(KeyCode.LeftArrow);
         bool rightHeld = Input.GetKey(KeyCode.RightArrow);
         bool upHeld = Input.GetKey(KeyCode.UpArrow);
+        bool guardHeld = Input.GetKey(KeyCode.Space);
+        bool guardDown = Input.GetKeyDown(KeyCode.Space);
 
-        if (leftDown || rightDown || upDown)
+        if (leftDown || rightDown || upDown || (guardDown && (leftHeld || rightHeld || upHeld)))
         {
-            QueueInputChord(leftDown, rightDown, upDown, leftHeld, rightHeld, upHeld);
+            QueueInputChord(leftDown, rightDown, upDown, leftHeld, rightHeld, upHeld, guardHeld);
         }
 
         if (inputPending && Time.time >= inputResolveAt)
@@ -380,7 +646,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
     }
 
-    private void QueueInputChord(bool leftDown, bool rightDown, bool upDown, bool leftHeld, bool rightHeld, bool upHeld)
+    private void QueueInputChord(bool leftDown, bool rightDown, bool upDown, bool leftHeld, bool rightHeld, bool upHeld, bool guardHeld)
     {
         // 아주 짧은 시간 동안 방향키 입력을 모아 대각선 입력을 하나의 공격 의도로 처리합니다.
         if (!inputPending)
@@ -395,6 +661,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         pendingLeft |= leftDown || leftHeld;
         pendingRight |= rightDown || rightHeld;
         pendingUp |= upDown || upHeld;
+        pendingGuard |= guardHeld;
 
         if (HasPendingCombinedInput())
         {
@@ -449,11 +716,19 @@ public sealed class BeatPrototypeController : MonoBehaviour
             }
         }
 
+        bool guardInput = pendingGuard;
         ClearInputChord();
 
         if (dirs.Count > 0)
         {
-            FireMany(dirs);
+            if (guardInput)
+            {
+                GuardMany(dirs);
+            }
+            else
+            {
+                FireMany(dirs);
+            }
         }
     }
 
@@ -463,6 +738,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
         pendingLeft = false;
         pendingRight = false;
         pendingUp = false;
+        pendingGuard = false;
     }
 
     private void FireMany(List<BeatDirection> dirs)
@@ -484,6 +760,25 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
 
         if (whiffs > 0)
+        {
+            whiffs = 0;
+            RefreshStatus();
+        }
+    }
+
+    private void GuardMany(List<BeatDirection> dirs)
+    {
+        bool blockedAttack = false;
+
+        for (int i = 0; i < dirs.Count; i++)
+        {
+            if (guardMap.TryGetValue(dirs[i], out BeatGuardHitbox box))
+            {
+                blockedAttack |= box.Fire();
+            }
+        }
+
+        if (blockedAttack)
         {
             whiffs = 0;
             RefreshStatus();
@@ -518,11 +813,49 @@ public sealed class BeatPrototypeController : MonoBehaviour
         return true;
     }
 
+    public bool TryBlockAttack(BeatEnemyAttack target, BeatDirection dir)
+    {
+        if (target == null || target.IsConsumed || target.Direction != dir)
+        {
+            return false;
+        }
+
+        double now = AudioSettings.dspTime;
+        if (!target.CanBeBlocked(now, hit.window))
+        {
+            return false;
+        }
+
+        blocks++;
+        whiffs = 0;
+
+        Debug.Log($"Block {dir}");
+
+        BlockFx(target.transform.position);
+        target.Consume();
+        liveAttacks.Remove(target);
+        RefreshStatus();
+        return true;
+    }
+
     public void RegisterMiss(BeatEnemy target)
     {
         if (target != null)
         {
             live.Remove(target);
+        }
+
+        misses++;
+        whiffs = 0;
+        comboNow = 0;
+        RefreshStatus();
+    }
+
+    public void RegisterAttackMiss(BeatEnemyAttack target)
+    {
+        if (target != null)
+        {
+            liveAttacks.Remove(target);
         }
 
         misses++;
@@ -594,6 +927,27 @@ public sealed class BeatPrototypeController : MonoBehaviour
         BeatImpactBurst.Spawn(target.transform.position, target.CurrentColor, power);
     }
 
+    private void BlockFx(Vector3 pos)
+    {
+        if (audio.hit != null && sfx != null)
+        {
+            sfx.pitch = Random.Range(0.78f, 0.88f);
+            sfx.PlayOneShot(audio.hit, audio.hitVol * 0.8f);
+        }
+
+        if (camFx != null)
+        {
+            camFx.Shake(fx.shakeTime * 0.75f, fx.shakePower * 0.7f);
+        }
+
+        if (punchFx != null)
+        {
+            punchFx.Punch(fx.punchTime, fx.punchScale);
+        }
+
+        BeatImpactBurst.Spawn(pos, new Color(0.2f, 0.75f, 1f, 1f), 0.9f);
+    }
+
     private void CheckGameEnd()
     {
         // 노래가 끝나고 남은 적까지 모두 처리되면 시작 씬으로 돌아갑니다.
@@ -607,7 +961,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
             return;
         }
 
-        if (live.Count > 0)
+        if (live.Count > 0 || liveAttacks.Count > 0)
         {
             return;
         }
@@ -671,6 +1025,17 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void SpawnOne(float beat, BeatDirection dir, int travel)
     {
+        if (Random.value < spawn.attackChance)
+        {
+            SpawnAttack(beat, dir);
+            return;
+        }
+
+        SpawnEnemy(beat, dir, travel);
+    }
+
+    private void SpawnEnemy(float beat, BeatDirection dir, int travel)
+    {
         BeatLane lane = BeatLaneCatalog.Get(dir);
         Vector3 end = player.position;
         Vector3 start = end + lane.DirectionVector * enemy.dist;
@@ -701,6 +1066,37 @@ public sealed class BeatPrototypeController : MonoBehaviour
             enemy.endSat,
             hit.window);
         live.Add(e);
+    }
+
+    private void SpawnAttack(float beat, BeatDirection dir)
+    {
+        BeatLane lane = BeatLaneCatalog.Get(dir);
+        Vector3 end = player.position;
+        Vector3 start = end + lane.DirectionVector * enemy.dist;
+        Color attackBlue = new Color(0.1f, 0.48f, 1f, 1f);
+        double warningDsp = BeatToDsp(beat);
+        double launchDsp = BeatToDsp(beat + 1f);
+        double arrivalDsp = BeatToDsp(beat + 2f);
+
+        GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        obj.name = $"{dir} Guard Attack";
+        obj.transform.position = start;
+        obj.transform.localScale = enemy.attackSize;
+        EnsureEnemyBody(obj);
+        BeatVisualUtility.SetMaterial(obj, Color.white);
+
+        BeatEnemyAttack attack = obj.AddComponent<BeatEnemyAttack>();
+        attack.Initialize(
+            this,
+            dir,
+            start,
+            end,
+            warningDsp,
+            launchDsp,
+            arrivalDsp,
+            hit.window,
+            attackBlue);
+        liveAttacks.Add(attack);
     }
 
     private BeatEnemy CreateEnemy(Vector3 pos)
@@ -831,7 +1227,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
             return;
         }
 
-        uiText.text = $"{song.Title} / {level.Title}\nHits {hits}   Misses {misses}\nCombo {comboNow}   Max {comboBest}\nWhiff {whiffs}/{Mathf.Max(1, combo.whiffBreak)}";
+        uiText.text = $"{song.Title} / {level.Title}\nHits {hits}   Blocks {blocks}   Misses {misses}\nCombo {comboNow}   Max {comboBest}\nWhiff {whiffs}/{Mathf.Max(1, combo.whiffBreak)}   Skill {skillUsesLeft}/{Mathf.Max(0, skill.maxUses)}";
     }
 
     #endregion
