@@ -7,13 +7,11 @@ public sealed class BeatEnemyAttack : MonoBehaviour
     private BeatPrototypeController controller;
     private Vector3 start;
     private Vector3 target;
-    private double warningDsp;
     private double launchDsp;
     private double arrivalDsp;
     private float missWindowSeconds;
     private Renderer attackRenderer;
     private MaterialPropertyBlock propertyBlock;
-    private bool warningShown;
 
     public BeatDirection Direction { get; private set; }
     public bool IsConsumed { get; private set; }
@@ -24,21 +22,19 @@ public sealed class BeatEnemyAttack : MonoBehaviour
         BeatDirection direction,
         Vector3 startPosition,
         Vector3 targetPosition,
-        double warningTimeDsp,
         double launchTimeDsp,
         double arrivalTimeDsp,
         float missWindow,
         Color color)
     {
         controller = owner;
+        IsConsumed = false;
         Direction = direction;
         start = startPosition;
         target = targetPosition;
-        warningDsp = warningTimeDsp;
         launchDsp = launchTimeDsp;
         arrivalDsp = arrivalTimeDsp;
         missWindowSeconds = missWindow;
-        warningShown = false;
 
         attackRenderer = GetComponentInChildren<Renderer>();
         propertyBlock = new MaterialPropertyBlock();
@@ -54,7 +50,6 @@ public sealed class BeatEnemyAttack : MonoBehaviour
         }
 
         double dspNow = AudioSettings.dspTime;
-        TryShowWarning(dspNow);
 
         if (dspNow < launchDsp)
         {
@@ -64,26 +59,14 @@ public sealed class BeatEnemyAttack : MonoBehaviour
 
         SetVisible(true);
         float rawProgress = Mathf.Clamp01((float)((dspNow - launchDsp) / Mathf.Max(0.001f, (float)(arrivalDsp - launchDsp))));
-        float progress = EaseOutFast(rawProgress);
+        float progress = EaseInFast(rawProgress);
         transform.position = Vector3.Lerp(start, target, progress);
 
         if (dspNow > arrivalDsp + missWindowSeconds)
         {
-            IsConsumed = true;
+            Consume();
             controller.RegisterAttackMiss(this);
-            Destroy(gameObject);
         }
-    }
-
-    private void TryShowWarning(double dspNow)
-    {
-        if (warningShown || dspNow < warningDsp)
-        {
-            return;
-        }
-
-        warningShown = true;
-        controller.ShowFastApproachLight(start);
     }
 
     private void ApplyColor(Color color)
@@ -107,10 +90,11 @@ public sealed class BeatEnemyAttack : MonoBehaviour
         }
     }
 
-    private static float EaseOutFast(float t)
+    private static float EaseInFast(float t)
     {
+        // 초반에는 천천히 움직이고, 플레이어에게 가까워질수록 급격히 빨라진다.
         t = Mathf.Clamp01(t);
-        return 1f - Mathf.Pow(1f - t, 4f);
+        return Mathf.Pow(t, 4f);
     }
 
     public bool CanBeBlocked(double dspNow, float blockWindowSeconds)
@@ -126,6 +110,6 @@ public sealed class BeatEnemyAttack : MonoBehaviour
         }
 
         IsConsumed = true;
-        Destroy(gameObject);
+        gameObject.SetActive(false);
     }
 }

@@ -56,6 +56,7 @@ public sealed class BeatEnemy : MonoBehaviour
     {
         // 스폰 시점에 컨트롤러가 계산한 이동, 색상, 판정 값을 한 번에 받습니다.
         controller = owner;
+        IsConsumed = false;
         Direction = direction;
         target = targetPosition;
         spawnDsp = spawnTimeDsp;
@@ -91,9 +92,8 @@ public sealed class BeatEnemy : MonoBehaviour
         // 도착 뒤 판정 시간이 지나면 미스로 처리합니다.
         if (dspNow > arrivalDsp + missWindowSeconds)
         {
-            IsConsumed = true;
+            Consume();
             controller.RegisterMiss(this);
-            Destroy(gameObject);
         }
     }
 
@@ -231,6 +231,6 @@ public sealed class BeatEnemy : MonoBehaviour
         }
 
         IsConsumed = true;
-        Destroy(gameObject);
+        gameObject.SetActive(false);
     }
 }

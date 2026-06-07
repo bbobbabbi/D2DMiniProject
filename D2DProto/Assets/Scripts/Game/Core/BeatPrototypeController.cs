@@ -35,6 +35,8 @@ public sealed class BeatPrototypeController : MonoBehaviour
         [Range(0f, 1f)] public float startSat = 0.3f;
         [Range(0f, 1f)] public float endSat = 1f;
         public float dist = 7f;
+        [Min(1)] public int poolSize = 64;
+        [Min(1)] public int attackPoolSize = 32;
     }
 
     [System.Serializable]
@@ -70,6 +72,18 @@ public sealed class BeatPrototypeController : MonoBehaviour
         // 스킬은 방향키 입력을 짧은 시간 동안 모아서 커맨드가 맞는지 확인한다.
         public float maxGap = 0.45f;
         public int maxUses = 2;
+    }
+
+    private sealed class LightCue
+    {
+        public readonly double Dsp;
+        public readonly Vector3 Position;
+
+        public LightCue(double dsp, Vector3 position)
+        {
+            Dsp = dsp;
+            Position = position;
+        }
     }
 
     [System.Serializable]
@@ -115,6 +129,11 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private readonly Dictionary<BeatDirection, BeatGuardHitbox> guardMap = new Dictionary<BeatDirection, BeatGuardHitbox>();
     private readonly List<BeatEnemy> live = new List<BeatEnemy>();
     private readonly List<BeatEnemyAttack> liveAttacks = new List<BeatEnemyAttack>();
+    private readonly List<BeatEnemy> enemyPool = new List<BeatEnemy>();
+    private readonly List<BeatEnemyAttack> attackPool = new List<BeatEnemyAttack>();
+    private readonly HashSet<int> enemyArrivalBeats = new HashSet<int>();
+    private readonly HashSet<int> attackArrivalBeats = new HashSet<int>();
+    private readonly List<LightCue> attackWarningLights = new List<LightCue>();
     private readonly BeatSkillInput[] skillBuffer = new BeatSkillInput[8];
 
     private SongInfo song;
@@ -125,6 +144,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private BeatCameraShake camFx;
     private BeatPunchScale punchFx;
     private TextMesh uiText;
+    private Transform poolRoot;
 
     private double songDsp;
     private int nextBeat;
@@ -163,12 +183,16 @@ public sealed class BeatPrototypeController : MonoBehaviour
         InitFxAssets();
         InitPlayer();
         InitHitboxes();
+        InitEnemyPools();
         InitStatus();
         InitAudio();
 
         spawnBeatStep = Mathf.Max(1, Mathf.RoundToInt(spawn.every / BeatSec));
         nextBeat = 0;
         skillUsesLeft = Mathf.Max(0, skill.maxUses);
+        enemyArrivalBeats.Clear();
+        attackArrivalBeats.Clear();
+        attackWarningLights.Clear();
 
         SpawnPhrase(nextBeat);
         nextBeat += spawnBeatStep;
@@ -182,6 +206,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
             return;
         }
 
+        ProcessAttackWarningLights();
         ReadSkillInput();
         ReadInput();
         ScheduleSpawns();
@@ -379,6 +404,90 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
     }
 
+    private void InitEnemyPools()
+    {
+        // 적은 스폰 순간에 새로 만들지 않고, 시작할 때 미리 만들어 둔 오브젝트를 재사용한다.
+        enemyPool.Clear();
+        attackPool.Clear();
+
+        GameObject root = new GameObject("Enemy Object Pool");
+        poolRoot = root.transform;
+
+        for (int i = 0; i < Mathf.Max(1, enemy.poolSize); i++)
+        {
+            enemyPool.Add(CreatePooledEnemy(i));
+        }
+
+        for (int i = 0; i < Mathf.Max(1, enemy.attackPoolSize); i++)
+        {
+            attackPool.Add(CreatePooledAttack(i));
+        }
+    }
+
+    private BeatEnemy CreatePooledEnemy(int index)
+    {
+        GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        obj.name = $"Pooled Enemy {index}";
+        obj.transform.SetParent(poolRoot, false);
+        EnsureEnemyBody(obj);
+        BeatVisualUtility.SetMaterial(obj, Color.white);
+
+        BeatEnemy pooledEnemy = obj.AddComponent<BeatEnemy>();
+        obj.SetActive(false);
+        return pooledEnemy;
+    }
+
+    private BeatEnemyAttack CreatePooledAttack(int index)
+    {
+        GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        obj.name = $"Pooled Guard Attack {index}";
+        obj.transform.SetParent(poolRoot, false);
+        EnsureEnemyBody(obj);
+        BeatVisualUtility.SetMaterial(obj, Color.white);
+
+        BeatEnemyAttack pooledAttack = obj.AddComponent<BeatEnemyAttack>();
+        obj.SetActive(false);
+        return pooledAttack;
+    }
+
+    private BeatEnemy GetPooledEnemy()
+    {
+        for (int i = 0; i < enemyPool.Count; i++)
+        {
+            BeatEnemy pooledEnemy = enemyPool[i];
+            if (pooledEnemy != null && !pooledEnemy.gameObject.activeSelf)
+            {
+                pooledEnemy.gameObject.SetActive(true);
+                return pooledEnemy;
+            }
+        }
+
+        // 풀이 부족하면 스폰을 버리지 않고 풀을 하나 확장해서 바로 사용한다.
+        BeatEnemy expandedEnemy = CreatePooledEnemy(enemyPool.Count);
+        enemyPool.Add(expandedEnemy);
+        expandedEnemy.gameObject.SetActive(true);
+        return expandedEnemy;
+    }
+
+    private BeatEnemyAttack GetPooledAttack()
+    {
+        for (int i = 0; i < attackPool.Count; i++)
+        {
+            BeatEnemyAttack pooledAttack = attackPool[i];
+            if (pooledAttack != null && !pooledAttack.gameObject.activeSelf)
+            {
+                pooledAttack.gameObject.SetActive(true);
+                return pooledAttack;
+            }
+        }
+
+        // 방어 전용 공격도 같은 방식으로 필요할 때 풀을 늘린다.
+        BeatEnemyAttack expandedAttack = CreatePooledAttack(attackPool.Count);
+        attackPool.Add(expandedAttack);
+        expandedAttack.gameObject.SetActive(true);
+        return expandedAttack;
+    }
+
     private void InitStatus()
     {
         GameObject obj = new GameObject("Beat Status");
@@ -397,6 +506,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void ReadSkillInput()
     {
+        // 스킬 입력은 공격/방어 입력과 같은 방향키를 쓰므로, 먼저 독립 버퍼에 기록한다.
         skipCombatInputThisFrame = false;
 
         if (Input.GetKey(KeyCode.Space))
@@ -440,6 +550,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private int CountSkillKeyDowns()
     {
+        // 한 프레임에 여러 방향키가 눌리면 스킬이 아니라 전투용 동시 입력으로 둔다.
         int count = 0;
 
         if (Input.GetKeyDown(KeyCode.LeftArrow))
@@ -497,6 +608,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void QueueSkillInput(BeatSkillInput input)
     {
+        // 첫 입력은 후보로만 보고, 두 번째 입력부터 실제 스킬 시도처럼 처리한다.
         if (skillBufferCount >= skillBuffer.Length)
         {
             FailSkillInput();
@@ -549,6 +661,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void ExecuteSkill(BeatSkillDefinition skillDef)
     {
+        // 성공한 스킬은 콤보를 끊지 않고, 남은 사용 횟수만 줄인다.
         if (skillUsesLeft <= 0)
         {
             FailSkillInput();
@@ -580,6 +693,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void ClearVisibleEnemies()
     {
+        // 현재 화면에 살아 있는 일반 적만 제거한다. 방어 전용 공격은 방어로 처리해야 한다.
         for (int i = live.Count - 1; i >= 0; i--)
         {
             BeatEnemy target = live[i];
@@ -768,6 +882,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void GuardMany(List<BeatDirection> dirs)
     {
+        // 방어 입력도 공격 입력과 같은 방향 묶음을 사용하지만, 대상은 BeatEnemyAttack뿐이다.
         bool blockedAttack = false;
 
         for (int i = 0; i < dirs.Count; i++)
@@ -901,6 +1016,35 @@ public sealed class BeatPrototypeController : MonoBehaviour
             "Approach Red Light");
     }
 
+    private void ProcessAttackWarningLights()
+    {
+        double now = AudioSettings.dspTime;
+
+        for (int i = attackWarningLights.Count - 1; i >= 0; i--)
+        {
+            LightCue cue = attackWarningLights[i];
+            if (now < cue.Dsp)
+            {
+                continue;
+            }
+
+            ShowAttackWarningLight(cue.Position);
+            attackWarningLights.RemoveAt(i);
+        }
+    }
+
+    private void ShowAttackWarningLight(Vector3 worldPosition)
+    {
+        // 방어 전용 공격의 경고는 한 박자 안에서 확실히 보이도록 일반 빛보다 조금 길게 띄운다.
+        BeatScreenLight.FlashVertical(
+            fx.redLight,
+            worldPosition,
+            Mathf.Max(fx.lightTime, BeatSec * 0.6f),
+            fx.lightAlpha,
+            fx.lightWidth,
+            "Guard Attack Red Light");
+    }
+
     private void HitFx(BeatEnemy target)
     {
         float beatBoost = target.TravelBeats <= 2 ? 1.25f : 1f;
@@ -929,6 +1073,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void BlockFx(Vector3 pos)
     {
+        // 방어 성공은 낮은 피치의 타격음과 작은 화면 흔들림으로 공격과 구분한다.
         if (audio.hit != null && sfx != null)
         {
             sfx.pitch = Random.Range(0.78f, 0.88f);
@@ -1016,22 +1161,49 @@ public sealed class BeatPrototypeController : MonoBehaviour
         }
 
         BeatDirection[] dirs = BeatSpawnPatternCatalog.GetRandomPattern(level.AllowMultiPatterns);
-
-        for (int i = 0; i < dirs.Length; i++)
+        int spawnKind = PickSpawnKind(beat, travel);
+        if (spawnKind < 0)
         {
-            SpawnOne(beat, dirs[i], travel);
-        }
-    }
-
-    private void SpawnOne(float beat, BeatDirection dir, int travel)
-    {
-        if (Random.value < spawn.attackChance)
-        {
-            SpawnAttack(beat, dir);
             return;
         }
 
-        SpawnEnemy(beat, dir, travel);
+        bool spawnAttackGroup = spawnKind == 1;
+
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            if (spawnAttackGroup)
+            {
+                SpawnAttack(beat, dirs[i]);
+            }
+            else
+            {
+                SpawnEnemy(beat, dirs[i], travel);
+            }
+        }
+    }
+
+    private int PickSpawnKind(float beat, int travel)
+    {
+        // 같은 도착 박자에 공격과 방어가 동시에 필요하지 않도록 도착 박자를 예약한다.
+        float enemyArrivalBeat = beat + travel;
+        float attackArrivalBeat = beat + 2f;
+        bool canSpawnEnemy = !attackArrivalBeats.Contains(BeatKey(enemyArrivalBeat));
+        bool canSpawnAttack = !enemyArrivalBeats.Contains(BeatKey(attackArrivalBeat));
+        bool useAttack = canSpawnAttack && (!canSpawnEnemy || Random.value < spawn.attackChance);
+
+        if (useAttack)
+        {
+            attackArrivalBeats.Add(BeatKey(attackArrivalBeat));
+            return 1;
+        }
+
+        if (canSpawnEnemy)
+        {
+            enemyArrivalBeats.Add(BeatKey(enemyArrivalBeat));
+            return 0;
+        }
+
+        return -1;
     }
 
     private void SpawnEnemy(float beat, BeatDirection dir, int travel)
@@ -1042,12 +1214,16 @@ public sealed class BeatPrototypeController : MonoBehaviour
         double startDsp = BeatToDsp(beat);
         double endDsp = BeatToDsp(beat + travel);
 
-        BeatEnemy e = CreateEnemy(start);
+        BeatEnemy e = GetPooledEnemy();
+        if (e == null)
+        {
+            return;
+        }
+
         GameObject obj = e.gameObject;
         obj.name = $"{dir} {travel}-Beat Enemy";
         obj.transform.position = start;
         obj.transform.localScale = travel == 2 ? enemy.fastSize : enemy.size;
-        EnsureEnemyBody(obj);
 
         Color hue = travel == 2 ? enemy.fastColor : enemy.color;
         e.Initialize(
@@ -1070,6 +1246,7 @@ public sealed class BeatPrototypeController : MonoBehaviour
 
     private void SpawnAttack(float beat, BeatDirection dir)
     {
+        // 방어 전용 공격은 빨간 경고 후, 파란 투사체가 한 박자 동안 플레이어에게 날아온다.
         BeatLane lane = BeatLaneCatalog.Get(dir);
         Vector3 end = player.position;
         Vector3 start = end + lane.DirectionVector * enemy.dist;
@@ -1078,34 +1255,29 @@ public sealed class BeatPrototypeController : MonoBehaviour
         double launchDsp = BeatToDsp(beat + 1f);
         double arrivalDsp = BeatToDsp(beat + 2f);
 
-        GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        BeatEnemyAttack attack = GetPooledAttack();
+        if (attack == null)
+        {
+            return;
+        }
+
+        attackWarningLights.Add(new LightCue(warningDsp, start));
+
+        GameObject obj = attack.gameObject;
         obj.name = $"{dir} Guard Attack";
         obj.transform.position = start;
         obj.transform.localScale = enemy.attackSize;
-        EnsureEnemyBody(obj);
-        BeatVisualUtility.SetMaterial(obj, Color.white);
 
-        BeatEnemyAttack attack = obj.AddComponent<BeatEnemyAttack>();
         attack.Initialize(
             this,
             dir,
             start,
             end,
-            warningDsp,
             launchDsp,
             arrivalDsp,
             hit.window,
             attackBlue);
         liveAttacks.Add(attack);
-    }
-
-    private BeatEnemy CreateEnemy(Vector3 pos)
-    {
-        // 요청대로 적 프리팹을 쓰지 않고, 지금은 런타임에서 바로 생성합니다.
-        GameObject obj = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        obj.transform.position = pos;
-        BeatVisualUtility.SetMaterial(obj, Color.white);
-        return obj.AddComponent<BeatEnemy>();
     }
 
     private static void EnsureEnemyBody(GameObject obj)
@@ -1213,6 +1385,11 @@ public sealed class BeatPrototypeController : MonoBehaviour
     private double BeatToDsp(float beat)
     {
         return songDsp + song.Offset + beat * BeatSec;
+    }
+
+    private int BeatKey(float beat)
+    {
+        return Mathf.RoundToInt(beat * 1000f);
     }
 
     private double SongTime(double now)
